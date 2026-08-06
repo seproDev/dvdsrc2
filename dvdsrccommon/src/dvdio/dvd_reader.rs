@@ -1,15 +1,17 @@
 use crate::bindings::dvdread::*;
 
 pub struct DvdReader {
+    dvd: *mut dvd_reader_t,
     dvd_file: *mut dvd_file_t,
     pub block_cnt: u64,
 }
 
 impl DvdReader {
-    pub fn new(dvd_file: *mut dvd_file_t) -> DvdReader {
+    pub fn new(dvd: *mut dvd_reader_t, dvd_file: *mut dvd_file_t) -> DvdReader {
         unsafe {
             let sz = DVDFileSize(dvd_file);
             DvdReader {
+                dvd,
                 dvd_file,
                 block_cnt: sz as _,
             }
@@ -40,6 +42,7 @@ impl Drop for DvdReader {
     fn drop(&mut self) {
         unsafe {
             DVDCloseFile(self.dvd_file);
+            DVDClose(self.dvd);
         }
     }
 }

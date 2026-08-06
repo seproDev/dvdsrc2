@@ -9,7 +9,9 @@ use std::{
 
 use const_str::cstr;
 use dvdsrccommon::{
-    bindings::mpeg2::{mpeg2_accel, mpeg2_init, mpeg2_sequence_t, mpeg2_state_t, mpeg2dec_t},
+    bindings::mpeg2::{
+        mpeg2_accel, mpeg2_close, mpeg2_init, mpeg2_sequence_t, mpeg2_state_t, mpeg2dec_t,
+    },
     byteorder::{ReadBytesExt, BE},
     do_index_dvd::handle_scratch_read,
     dvdio::{cache_seek_reader::CacheSeekReader, proper_dvd_reader::ProperDvdReader},
@@ -52,6 +54,14 @@ struct FullFilterMutStuff {
 
     mpeg2_decoder: *mut mpeg2dec_t,
     last_decoded_vobu: usize,
+}
+
+impl Drop for FullFilterMutStuff {
+    fn drop(&mut self) {
+        unsafe {
+            mpeg2_close(self.mpeg2_decoder);
+        }
+    }
 }
 
 pub struct FullVtsFilter {
@@ -159,6 +169,8 @@ impl Filter for FullVtsFilter {
             if cfg!(target_os = "windows") {
                 mpeg2_accel(0);
             }
+            let mpeg2_decoder = mpeg2_init();
+            assert!(!mpeg2_decoder.is_null());
             let filter = FullVtsFilter {
                 vi: vi.clone(),
                 //     vts: indexv,
@@ -169,7 +181,7 @@ impl Filter for FullVtsFilter {
                 mut_stuff: Arc::new(Mutex::new(FullFilterMutStuff {
                     frame_cache: HashMap::new(),
                     reader,
-                    mpeg2_decoder: mpeg2_init(),
+                    mpeg2_decoder,
                     last_decoded_vobu: usize::MAX - 14,
                 })),
             };

@@ -31,6 +31,14 @@ struct FullFilterMutStuff {
     buffer: Vec<u8>,
 }
 
+impl Drop for FullFilterMutStuff {
+    fn drop(&mut self) {
+        unsafe {
+            a52::a52_free(self.a52_decoder);
+        }
+    }
+}
+
 pub struct FullVtsFilterAc3 {
     ai: AudioInfo,
     channel_map: Vec<usize>,

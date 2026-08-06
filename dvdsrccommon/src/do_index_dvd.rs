@@ -93,10 +93,6 @@ pub fn do_index_vts<P: AsRef<Path>>(
         .unwrap();
     }
     std::fs::write(dir.join(format!("{i}{postfix}.bin")), cnts).unwrap();
-    unsafe {
-        DVDClose(dvd);
-    }
-
     Ok(())
 }
 
@@ -140,12 +136,15 @@ impl OpenDvdBlockReader {
                     DvdBlockReaderDomain::Title => dvd_read_domain_t_DVD_READ_TITLE_VOBS,
                 },
             );
-            assert!(!file.is_null());
+            if file.is_null() {
+                DVDClose(dvd);
+                panic!("Failed to open DVD VOB file");
+            }
 
             // let ifo = ifoOpen(dvd, vts);
             //assert!(!ifo.is_null());
 
-            let dvd_reader = DvdReader::new(file);
+            let dvd_reader = DvdReader::new(dvd, file);
             let maxsize = dvd_reader.block_cnt * 2048;
             let b = ProperDvdReader::new(dvd_reader);
 
