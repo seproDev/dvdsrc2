@@ -54,6 +54,7 @@ pub fn raw_audio_frames_init(
     let mut pts_cut_end = 0;
 
     let real_stream_idx = audio as u8 + if is_ac3 { 0x80 } else { 0xA0 };
+    let selection_start_ptm = vobus[0].v.first_ptm;
 
     //TODO: ENDS WITH LAST VOBU WITH AUDIO
     let ends_with_vts_last_vobu = vobus[vobus.len() - 1].i == index.vobus.len() - 1;
@@ -123,10 +124,6 @@ pub fn raw_audio_frames_init(
             first_audio_vobu_idx
         );
     }
-    let elapsed = vobus[..first_audio_vobu_idx]
-        .iter()
-        .map(|vobu| vobu.v.last_ptm - vobu.v.first_ptm)
-        .sum::<u32>();
     let first_audio_stream = vobus[first_audio_vobu_idx]
         .v
         .streams
@@ -207,12 +204,10 @@ pub fn raw_audio_frames_init(
             let frame_start = a.pts + frame_length * (j);
             let frame_end = a.pts + frame_length * (j + 1);
 
-            if frame_end >= vobus[first_audio_vobu_idx].v.first_ptm {
+            if frame_end > selection_start_ptm {
                 //TODO: this can be improved
                 //if is_ac3 {
-                start_offset_pts = vobus[first_audio_vobu_idx].v.first_ptm as i32
-                    - frame_start as i32
-                    + elapsed as i32;
+                start_offset_pts = selection_start_ptm as i32 - frame_start as i32;
                 start_byte_offset =
                     a.offset + j * packet_lenght as u32 - if is_lpcm { 3 } else { 0 };
                 //} else if is_lpcm{
