@@ -69,13 +69,7 @@ impl Filter for FullVtsFilterAc3 {
                 .get_int(key!(c"audio"), 0)
                 .expect("Failed to get audio");
 
-            let ac3info = raw_audio_frames_init(
-                reader,
-                open_dvd_vobus.indexed,
-                open_dvd_vobus.vobus,
-                audio as _,
-                false,
-            );
+            let ac3info = raw_audio_frames_init(reader, open_dvd_vobus.vobus, audio as _, false);
 
             let flags = ac3info.ac3_fingerprint.0 as u32;
             let (num_channels, channel_layout, channel_map) = if flags == a52::A52_STEREO {

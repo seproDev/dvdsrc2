@@ -44,13 +44,7 @@ impl Filter for FullVtsFilterLpcm {
             .get_int(key!(c"audio"), 0)
             .expect("Failed to get audio");
 
-        let lpcminfo = raw_audio_frames_init(
-            reader,
-            open_dvd_vobus.indexed.clone(),
-            open_dvd_vobus.vobus,
-            audio as _,
-            true,
-        );
+        let lpcminfo = raw_audio_frames_init(reader, open_dvd_vobus.vobus, audio as _, true);
         let num_samples = lpcminfo.samples_per_frame as i64 * lpcminfo.frame_cnt as i64;
 
         let num_frames =

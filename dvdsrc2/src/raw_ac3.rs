@@ -43,13 +43,7 @@ impl Filter for RawAc3Filter {
             .get_int(key!(c"audio"), 0)
             .expect("Failed to get audio");
 
-        let ac3info = raw_audio_frames_init(
-            reader,
-            open_dvd_vobus.indexed.clone(),
-            open_dvd_vobus.vobus,
-            audio as _,
-            false,
-        );
+        let ac3info = raw_audio_frames_init(reader, open_dvd_vobus.vobus, audio as _, false);
 
         let vi = VideoInfo {
             format: vapoursynth4_rs::ffi::VSVideoFormat {
