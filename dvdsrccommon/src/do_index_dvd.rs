@@ -20,7 +20,7 @@ use crate::{
     mpeg2video::{
         extension_header, group_of_pictures_header, picture_header, sequence_header, Extension,
     },
-    mpegps::{pes, start_code, ReadToVec},
+    mpegps::{pack_header, pes, start_code, ReadToVec},
     open_dvd,
 };
 
@@ -160,10 +160,19 @@ fn do_index(
     vts: i32,
     domain: DvdBlockReaderDomain,
 ) -> Result<IndexedVts, std::io::Error> {
+    // DVDFileSize can include bogus UDF VOB entries. The navigation map is the
+    // authoritative list of title-domain VOBUs and lets us resynchronize after
+    // unreferenced or copy-protection sectors.
+    let admap = if domain.is_menu() {
+        None
+    } else {
+        Some(parse_vobu_admap(&get_ifo_file(dvd, vts as _)))
+    };
     let r = OpenDvdBlockReader::new(dvd, vts, domain);
 
     let maxsize = r.maxsize;
     let mut b = r.reader;
+    let mut stream_end_sector = (maxsize / 2048) as u32;
 
     let mut video_buffer: Vec<u8> = Vec::with_capacity(2048 * 1000);
 
@@ -178,6 +187,7 @@ fn do_index(
 
     let mut current_vobu = Vobu::default();
     let mut vobus = Vec::new();
+    let mut pending_invalid_vobu_sectors = Vec::new();
 
     let finalize_vobu = |current_vobu: &mut Vobu,
                          vobus: &mut Vec<Vobu>,
@@ -240,16 +250,46 @@ fn do_index(
     loop {
         let crnt = b.seek(SeekFrom::Current(0))?;
 
-        if crnt == maxsize {
+        if crnt >= maxsize {
             break;
         }
 
-        assert_eq!(start_code(&mut b)?, 0xBA);
-        b.read_exact(&mut scratch[0..10])?;
+        if let Err(error) = pack_header(&mut b) {
+            let sector = (crnt / 2048) as u32;
+            let is_mapped_vobu = admap
+                .as_ref()
+                .map_or(false, |entries| entries.binary_search(&sector).is_ok());
+            let next_vobu = admap
+                .as_ref()
+                .and_then(|entries| entries.iter().copied().find(|entry| *entry > sector));
 
-        //TODO: add
-        //let stuff = scratch[9] & 0b00000111;
-        //assert_eq!(stuff,0);
+            if let Some(next_sector) = next_vobu {
+                let mapped = if is_mapped_vobu { "mapped " } else { "" };
+                eprintln!("WARNING: Skipping invalid {mapped}DVD sectors {sector}..{next_sector}");
+                if is_mapped_vobu {
+                    // Some protected discs put dummy VOBUs in the ADMAP. Keep
+                    // their index positions aligned with the IFO, but give
+                    // them no payload or frames.
+                    pending_invalid_vobu_sectors.push(sector);
+                }
+                b.seek(SeekFrom::Start(next_sector as u64 * 2048))?;
+                continue;
+            }
+
+            if !is_mapped_vobu && admap.is_some() {
+                stream_end_sector = sector;
+                break;
+            }
+
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to parse MPEG-PS pack at byte {crnt}, sector {} of {}: {error}",
+                    crnt / 2048,
+                    maxsize / 2048,
+                ),
+            ));
+        }
 
         loop {
             let nxt = start_code(&mut b)?;
@@ -276,6 +316,12 @@ fn do_index(
                                     &mut video_buffer,
                                     &mut frames_seen,
                                 );
+                                vobus.extend(pending_invalid_vobu_sectors.drain(..).map(
+                                    |sector_start| Vobu {
+                                        sector_start,
+                                        ..Vobu::default()
+                                    },
+                                ));
                             }
 
                             vobu_n += 1;
@@ -393,27 +439,34 @@ fn do_index(
         &mut video_buffer,
         &mut frames_seen,
     );
+    vobus.extend(
+        pending_invalid_vobu_sectors
+            .drain(..)
+            .map(|sector_start| Vobu {
+                sector_start,
+                ..Vobu::default()
+            }),
+    );
 
-    if !domain.is_menu() {
-        let admap = parse_vobu_admap(&get_ifo_file(dvd, vts as _));
+    if let Some(admap) = admap {
         let mut admap_failed = vobus.len() != admap.len();
 
         if !admap_failed {
-            for (i, kk) in admap.into_iter().enumerate() {
-                if vobus[i].sector_start != kk {
+            for (i, kk) in admap.iter().enumerate() {
+                if vobus[i].sector_start != *kk {
                     admap_failed = true;
                 }
             }
         }
 
         if admap_failed {
-            eprintln!("ADMAP mismath between what we saw in the stream vs what we got");
+            eprintln!("ADMAP mismatch between the indexed stream and the IFO");
         }
     }
 
     return Ok(IndexedVts {
         vobus,
-        total_size_blocks: (maxsize / 2048) as u32,
+        total_size_blocks: stream_end_sector,
     });
 }
 
