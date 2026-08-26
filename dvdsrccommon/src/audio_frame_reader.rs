@@ -8,7 +8,7 @@ use byteorder::{ReadBytesExt, BE};
 use crate::{
     audio_demuxing::XAudioFrameVobuInfo,
     dvdio::{cache_seek_reader::CacheSeekReader, proper_dvd_reader::ProperDvdReader},
-    mpegps::{pes, start_code},
+    mpegps::{pack_header, pes, start_code},
 };
 
 pub struct AudioFrameReader {
@@ -88,9 +88,7 @@ pub fn demux_audio(
     loop {
         rdd.read_exact(&mut buffer)?;
         let mut b = Cursor::new(&buffer);
-        assert_eq!(start_code(&mut b)?, 0xBA);
-
-        b.read_exact(&mut scratch[0..10])?;
+        pack_header(&mut b)?;
         loop {
             let nxt = start_code(&mut b)?;
             let sz = b.read_u16::<BE>()? as usize;

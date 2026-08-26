@@ -16,7 +16,7 @@ use dvdsrccommon::{
     do_index_dvd::handle_scratch_read,
     dvdio::{cache_seek_reader::CacheSeekReader, proper_dvd_reader::ProperDvdReader},
     index::{FrameType, Vobu},
-    mpegps::start_code,
+    mpegps::{pack_header, start_code},
 };
 use vapoursynth4_rs::{
     core::CoreRef,
@@ -520,9 +520,7 @@ fn demux_video(
     loop {
         rdd.read_exact(&mut buffer)?;
         let mut b = Cursor::new(&buffer);
-        assert_eq!(start_code(&mut b)?, 0xBA);
-
-        b.read_exact(&mut scratch[0..10])?;
+        pack_header(&mut b)?;
         loop {
             let nxt = start_code(&mut b)?;
             let sz = b.read_u16::<BE>()? as usize;

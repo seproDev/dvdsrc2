@@ -29,12 +29,30 @@ pub fn parse_pts(flag: u8, pts_bytesx: &[u8]) -> u32 {
 pub fn start_code(mut a: impl Read) -> Result<u8, std::io::Error> {
     let mut buf = [0u8; 4];
     a.read_exact(&mut buf)?;
-    assert_eq!(
-        buf[0..3],
-        [0, 0, 1],
-        "Does not look like a startcode. Something went wrong while parsing the mpeg-ps stream."
-    );
+    if buf[0..3] != [0, 0, 1] {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid MPEG-PS start code prefix: {:02X?}", &buf[..3]),
+        ));
+    }
     Ok(buf[3])
+}
+
+pub fn pack_header(mut reader: impl Read) -> Result<(), std::io::Error> {
+    let code = start_code(&mut reader)?;
+    if code != 0xBA {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("expected MPEG-PS pack header, found start code 0x{code:02X}"),
+        ));
+    }
+
+    let mut header = [0u8; 10];
+    reader.read_exact(&mut header)?;
+    let stuffing_length = (header[9] & 0b111) as usize;
+    let mut stuffing = [0u8; 7];
+    reader.read_exact(&mut stuffing[..stuffing_length])?;
+    Ok(())
 }
 
 pub struct Pes {
@@ -97,5 +115,31 @@ impl<T: Read> ReadToVec for T {
         let mut v = vec![0u8; b];
         self.read_exact(&mut v[0..b])?;
         Ok(Cursor::new(v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, ErrorKind};
+
+    use super::{pack_header, start_code};
+
+    #[test]
+    fn pack_header_consumes_stuffing_bytes() {
+        let mut bytes = vec![0, 0, 1, 0xBA];
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+        bytes.extend_from_slice(b"DVD");
+        bytes.extend_from_slice(&[0, 0, 1, 0xBB]);
+        let mut reader = Cursor::new(bytes);
+
+        pack_header(&mut reader).unwrap();
+        assert_eq!(start_code(&mut reader).unwrap(), 0xBB);
+    }
+
+    #[test]
+    fn invalid_start_code_is_an_error() {
+        let error = start_code(Cursor::new(*b"DVDx")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("44, 56, 44"));
     }
 }
