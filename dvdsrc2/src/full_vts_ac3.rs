@@ -6,7 +6,9 @@ use std::{
 
 use const_str::cstr;
 use dvdsrccommon::{
-    audio_demuxing::{raw_audio_frames_init, AudioFramesInfo},
+    audio_demuxing::{
+        timed_ac3_frames_init, AudioFramePlacement, AudioFramesInfo, TimedAudioFramesInfo,
+    },
     bindings::a52,
 };
 use vapoursynth4_rs::{
@@ -22,12 +24,9 @@ use vapoursynth4_rs::{
 use crate::{add_audio_props, open_dvd_vobus};
 
 struct FullFilterMutStuff {
-    ac3info: AudioFramesInfo,
-
+    timed: TimedAudioFramesInfo,
     a52_decoder: *mut a52::a52_state_t,
     drc_scale: f32,
-    latest_n: i32,
-
     buffer: Vec<u8>,
 }
 
@@ -42,7 +41,6 @@ impl Drop for FullFilterMutStuff {
 pub struct FullVtsFilterAc3 {
     ai: AudioInfo,
     channel_map: Vec<usize>,
-    //vts: IndexedVts,
     mut_stuff: Arc<Mutex<FullFilterMutStuff>>,
 }
 
@@ -69,9 +67,15 @@ impl Filter for FullVtsFilterAc3 {
                 .get_int(key!(c"audio"), 0)
                 .expect("Failed to get audio");
 
-            let ac3info = raw_audio_frames_init(reader, open_dvd_vobus.vobus, audio as _, false);
+            let timed = timed_ac3_frames_init(
+                reader,
+                &open_dvd_vobus.indexed,
+                &open_dvd_vobus.ranges,
+                audio as _,
+            )
+            .map_err(|error| CString::new(error.to_string()).unwrap())?;
 
-            let flags = ac3info.ac3_fingerprint.0 as u32;
+            let flags = timed.frames.ac3_fingerprint.0 as u32;
             let (num_channels, channel_layout, channel_map) = if flags == a52::A52_STEREO {
                 (2, 3, vec![0, 1])
             } else if flags == a52::A52_3F2R + a52::A52_LFE {
@@ -99,11 +103,9 @@ impl Filter for FullVtsFilterAc3 {
                 unreachable!();
             };
             {
-                let num_samples = (ac3info.frame_cnt * 256 * 6) as i64;
+                let num_samples = timed.num_samples;
                 let num_frames = (num_samples + VS_AUDIO_FRAME_SAMPLES as i64 - 1)
                     / VS_AUDIO_FRAME_SAMPLES as i64;
-
-                //assert_eq!(ac3info.frame_cnt as i64, num_frames * 2);
 
                 let ai = AudioInfo {
                     format: vapoursynth4_rs::ffi::VSAudioFormat {
@@ -113,7 +115,7 @@ impl Filter for FullVtsFilterAc3 {
                         num_channels,
                         channel_layout,
                     },
-                    sample_rate: ac3info.ac3_fingerprint.1,
+                    sample_rate: timed.frames.ac3_fingerprint.1,
                     num_samples,
                     num_frames: num_frames as i32,
                 };
@@ -123,14 +125,12 @@ impl Filter for FullVtsFilterAc3 {
                 let mutdata = FullFilterMutStuff {
                     a52_decoder,
                     drc_scale: drc_scale as f32,
-                    buffer: vec![0u8; ac3info.frame_length as usize],
-                    ac3info,
-                    latest_n: -1,
+                    buffer: vec![0u8; timed.frames.frame_length as usize],
+                    timed,
                 };
                 let filter = FullVtsFilterAc3 {
                     ai: ai.clone(),
                     channel_map,
-                    // vts: indexv,
                     mut_stuff: Arc::new(Mutex::new(mutdata)),
                 };
 
@@ -163,128 +163,84 @@ impl Filter for FullVtsFilterAc3 {
         unsafe {
             let mut stuff = self.mut_stuff.lock().unwrap();
             let mut buffer = stuff.buffer.clone();
-            let latest_n = stuff.latest_n;
-            let sample_start = n * VS_AUDIO_FRAME_SAMPLES;
-            let inner_frame = sample_start as u64 / (256 * 6);
-            assert_eq!(VS_AUDIO_FRAME_SAMPLES / (6 * 256), 2);
-            assert_eq!(VS_AUDIO_FRAME_SAMPLES % (6 * 256), 0);
+            let sample_start = n as i64 * VS_AUDIO_FRAME_SAMPLES as i64;
+            let sample_count =
+                (self.ai.num_samples - sample_start).min(VS_AUDIO_FRAME_SAMPLES as i64) as i32;
+            let sample_end = sample_start + sample_count as i64;
+            let first_placement = stuff
+                .timed
+                .placements
+                .partition_point(|placement| placement.copy_end_sample <= sample_start);
+            let placements: Vec<AudioFramePlacement> = stuff.timed.placements[first_placement..]
+                .iter()
+                .copied()
+                .take_while(|placement| placement.copy_start_sample < sample_end)
+                .collect();
 
-            let discontinuity = latest_n + 1 != n;
-            if discontinuity {
-                a52::a52_free(stuff.a52_decoder);
-                stuff.a52_decoder = a52::a52_init(0);
-                assert!(!stuff.a52_decoder.is_null());
-            }
-            let a52_decoder = stuff.a52_decoder;
-            let drc_scale = &mut stuff.drc_scale as *mut f32;
-            let ac3info: &mut AudioFramesInfo = &mut stuff.ac3info;
-
-            let is_lastt = (n + 1) == self.ai.num_frames;
-
-            let mut level = 1.0;
-
-            let mut newframe = core.new_audio_frame(
-                &self.ai.format,
-                if is_lastt && (self.ai.num_samples as i64 % VS_AUDIO_FRAME_SAMPLES as i64) != 0 {
-                    VS_AUDIO_FRAME_SAMPLES / 2
-                } else {
-                    VS_AUDIO_FRAME_SAMPLES
-                },
-                None,
+            let mut newframe = core.new_audio_frame(&self.ai.format, sample_count, None);
+            add_audio_props(
+                n as _,
+                newframe.properties_mut().unwrap(),
+                &stuff.timed.frames,
             );
-            add_audio_props(n as _, newframe.properties_mut().unwrap(), ac3info);
 
             let channel_cnt = self.ai.format.num_channels;
-
-            if discontinuity && inner_frame != 0 {
-                ac3info
-                    .reader
-                    .seek(SeekFrom::Start(
-                        (inner_frame - 1) * ac3info.frame_length as u64,
-                    ))
-                    .unwrap();
-                ac3info
-                    .reader
-                    .read_exact(&mut buffer[0..ac3info.frame_length as usize])
-                    .unwrap();
-                buffer_block(
-                    a52_decoder,
-                    buffer.as_mut_ptr(),
-                    ac3info,
-                    &mut level,
-                    drc_scale,
-                );
-                for _ in 0..6 {
-                    a52::a52_block(a52_decoder);
-                }
-            }
-
-            ac3info
-                .reader
-                .seek(SeekFrom::Start(
-                    inner_frame as u64 * ac3info.frame_length as u64,
-                ))
-                .unwrap();
-            ac3info
-                .reader
-                .read_exact(&mut buffer[0..ac3info.frame_length as usize])
-                .unwrap();
-
-            let samples = a52::a52_samples(a52_decoder);
-
-            buffer_block(
-                a52_decoder,
-                buffer.as_mut_ptr(),
-                ac3info,
-                &mut level,
-                drc_scale,
-            );
-
             let wps: Vec<*mut f32> = (0..channel_cnt)
                 .map(|e| newframe.channel_mut(e) as *mut f32)
                 .collect();
-
-            for blk in 0..6 {
-                a52::a52_block(a52_decoder);
-                for (ch, source_ch) in self.channel_map.iter().copied().enumerate() {
-                    for a1 in 0..256 {
-                        *(wps[ch].offset(blk * 256 + a1)) =
-                            *samples.offset(a1 as isize + 256 * source_ch as isize);
-                    }
-                }
+            for write_ptr in &wps {
+                std::ptr::write_bytes(*write_ptr, 0, sample_count as usize);
             }
 
-            if inner_frame + 1 < ac3info.frame_cnt as u64 {
-                ac3info
-                    .reader
-                    .seek(SeekFrom::Start(
-                        (inner_frame as u64 + 1) * ac3info.frame_length as u64,
-                    ))
-                    .unwrap();
-                ac3info
-                    .reader
-                    .read_exact(&mut buffer[0..ac3info.frame_length as usize])
-                    .unwrap();
-                buffer_block(
-                    a52_decoder,
-                    buffer.as_mut_ptr(),
-                    ac3info,
-                    &mut level,
+            let drc_scale = &mut stuff.drc_scale as *mut f32;
+            let mut last_decoded_source: Option<u32> = None;
+            for placement in placements {
+                if last_decoded_source.and_then(|source| source.checked_add(1))
+                    != Some(placement.source_frame)
+                {
+                    a52::a52_free(stuff.a52_decoder);
+                    stuff.a52_decoder = a52::a52_init(0);
+                    assert!(!stuff.a52_decoder.is_null());
+
+                    if placement.has_preroll {
+                        let _ = decode_source_frame(
+                            stuff.a52_decoder,
+                            placement.source_frame - 1,
+                            &mut stuff.timed.frames,
+                            &mut buffer,
+                            &self.channel_map,
+                            drc_scale,
+                        )?;
+                    }
+                }
+
+                let Some(decoded) = decode_source_frame(
+                    stuff.a52_decoder,
+                    placement.source_frame,
+                    &mut stuff.timed.frames,
+                    &mut buffer,
+                    &self.channel_map,
                     drc_scale,
-                );
-                for blk in 0..6 {
-                    let _ = a52::a52_block(a52_decoder);
-
-                    for (ch, source_ch) in self.channel_map.iter().copied().enumerate() {
-                        for a1 in 0..256 {
-                            *(wps[ch].offset(blk * 256 + a1 + 256 * 6)) =
-                                *samples.offset(a1 as isize + 256 * source_ch as isize);
-                        }
-                    }
+                )?
+                else {
+                    last_decoded_source = None;
+                    continue;
+                };
+                let copy_start = placement.copy_start_sample.max(sample_start);
+                let copy_end = placement.copy_end_sample.min(sample_end);
+                let source_start = (copy_start - placement.output_start_sample) as usize;
+                let destination_start = (copy_start - sample_start) as usize;
+                let copy_length = (copy_end - copy_start) as usize;
+                for channel in 0..channel_cnt as usize {
+                    std::ptr::copy_nonoverlapping(
+                        decoded[channel * 1536 + source_start..].as_ptr(),
+                        wps[channel].add(destination_start),
+                        copy_length,
+                    );
                 }
+                last_decoded_source = Some(placement.source_frame);
             }
-            stuff.latest_n = n;
-            return Ok(Some(newframe));
+            Ok(Some(newframe))
         }
     }
 
@@ -295,32 +251,75 @@ impl Filter for FullVtsFilterAc3 {
     const FILTER_MODE: FilterMode = FilterMode::Unordered;
 }
 
-fn buffer_block(
+fn decode_source_frame(
     a52_decoder: *mut a52::a52_state_t,
-    buffer_ptr: *mut u8,
+    source_frame: u32,
     ac3info: &mut AudioFramesInfo,
-    level: &mut f32,
+    buffer: &mut [u8],
+    channel_map: &[usize],
     drc_scale: *mut f32,
-) {
+) -> Result<Option<Vec<f32>>, CString> {
+    ac3info
+        .reader
+        .seek(SeekFrom::Start(
+            source_frame as u64 * ac3info.frame_length as u64,
+        ))
+        .map_err(|_| c"Failed to seek in the AC-3 stream")?;
+    ac3info
+        .reader
+        .read_exact(&mut buffer[..ac3info.frame_length as usize])
+        .map_err(|_| c"Failed to read an AC-3 frame")?;
+
     unsafe {
         let (mut flags, mut sample_rate, mut bit_rate) = (0, 0, 0);
-
-        let syncinforet =
-            a52::a52_syncinfo(buffer_ptr, &mut flags, &mut sample_rate, &mut bit_rate);
-        assert_eq!(syncinforet, ac3info.frame_length as i32);
-        assert_eq!(flags, ac3info.ac3_fingerprint.0);
-        assert_eq!(sample_rate, ac3info.ac3_fingerprint.1);
-        assert_eq!(bit_rate, ac3info.ac3_fingerprint.2);
-
-        a52::a52_frame(
-            a52_decoder,
-            buffer_ptr,
-            &mut ac3info.ac3_fingerprint.0,
-            level,
-            0.0,
+        let sync_length = a52::a52_syncinfo(
+            buffer.as_mut_ptr(),
+            &mut flags,
+            &mut sample_rate,
+            &mut bit_rate,
         );
+        if sync_length == 0 {
+            // Seamless DVD boundaries can advertise duplicate or partial AC-3
+            // access units. Leave their scheduled interval as silence.
+            return Ok(None);
+        }
+        if sync_length != ac3info.frame_length as i32
+            || flags != ac3info.ac3_fingerprint.0
+            || sample_rate != ac3info.ac3_fingerprint.1
+            || bit_rate != ac3info.ac3_fingerprint.2
+        {
+            return Err(c"Inconsistent AC-3 stream parameters".into());
+        }
+
+        let mut decode_flags = flags;
+        let mut level = 1.0;
+        if a52::a52_frame(
+            a52_decoder,
+            buffer.as_mut_ptr(),
+            &mut decode_flags,
+            &mut level,
+            0.0,
+        ) != 0
+        {
+            return Ok(None);
+        }
 
         a52::a52_dynrng(a52_decoder, Some(adjust_drc), drc_scale.cast());
+
+        let samples = a52::a52_samples(a52_decoder);
+        let mut decoded = vec![0.0_f32; channel_map.len() * 1536];
+        for block in 0..6 {
+            if a52::a52_block(a52_decoder) != 0 {
+                return Ok(None);
+            }
+            for (channel, source_channel) in channel_map.iter().copied().enumerate() {
+                for sample in 0..256 {
+                    decoded[channel * 1536 + block * 256 + sample] =
+                        *samples.add(source_channel * 256 + sample);
+                }
+            }
+        }
+        Ok(Some(decoded))
     }
 }
 

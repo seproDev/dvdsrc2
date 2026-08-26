@@ -66,6 +66,7 @@ pub fn parse_range<'a>(input: MapRef<'a>, indexv: &IndexedVts) -> Result<Vec<Vob
 pub struct OpenDvdVobus {
     //dvd: *mut dvd_reader_t,
     indexed: IndexedVts,
+    ranges: Vec<(u32, u32)>,
     vobus: Vec<EVobu>,
     reader: CacheSeekReader<ProperDvdReader>,
 }
@@ -99,6 +100,7 @@ fn open_dvd_vobus(input: MapRef<'_>) -> Result<OpenDvdVobus, CString> {
 
     Ok(OpenDvdVobus {
         indexed: indexv,
+        ranges,
         vobus,
         reader,
     })
