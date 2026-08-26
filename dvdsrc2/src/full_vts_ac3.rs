@@ -124,12 +124,14 @@ impl Filter for FullVtsFilterAc3 {
                     num_frames: num_frames as i32,
                 };
 
+                let a52_decoder = a52::a52_init(0);
+                assert!(!a52_decoder.is_null());
                 let mutdata = FullFilterMutStuff {
-                    a52_decoder: a52::a52_init(0),
+                    a52_decoder,
                     drc_scale: drc_scale as f32,
                     buffer: vec![0u8; ac3info.frame_length as usize],
                     ac3info,
-                    latest_n: i32::MAX / 2,
+                    latest_n: -1,
                 };
                 let filter = FullVtsFilterAc3 {
                     ai: ai.clone(),
@@ -167,15 +169,21 @@ impl Filter for FullVtsFilterAc3 {
         unsafe {
             let mut stuff = self.mut_stuff.lock().unwrap();
             let mut buffer = stuff.buffer.clone();
-            let a52_decoder = stuff.a52_decoder;
-            let drc_scale = &mut stuff.drc_scale as *mut f32;
             let latest_n = stuff.latest_n;
-
-            let ac3info: &mut AudioFramesInfo = &mut stuff.ac3info;
             let sample_start = n * VS_AUDIO_FRAME_SAMPLES;
             let inner_frame = sample_start as u64 / (256 * 6);
             assert_eq!(VS_AUDIO_FRAME_SAMPLES / (6 * 256), 2);
             assert_eq!(VS_AUDIO_FRAME_SAMPLES % (6 * 256), 0);
+
+            let discontinuity = latest_n + 1 != n;
+            if discontinuity {
+                a52::a52_free(stuff.a52_decoder);
+                stuff.a52_decoder = a52::a52_init(0);
+                assert!(!stuff.a52_decoder.is_null());
+            }
+            let a52_decoder = stuff.a52_decoder;
+            let drc_scale = &mut stuff.drc_scale as *mut f32;
+            let ac3info: &mut AudioFramesInfo = &mut stuff.ac3info;
 
             let is_lastt = (n + 1) == self.ai.num_frames;
 
@@ -194,11 +202,11 @@ impl Filter for FullVtsFilterAc3 {
 
             let channel_cnt = self.ai.format.num_channels;
 
-            if latest_n + 1 != n && !(n == 0) {
+            if discontinuity && inner_frame != 0 {
                 ac3info
                     .reader
                     .seek(SeekFrom::Start(
-                        (inner_frame as u64 - 1) * ac3info.frame_length as u64,
+                        (inner_frame - 1) * ac3info.frame_length as u64,
                     ))
                     .unwrap();
                 ac3info
